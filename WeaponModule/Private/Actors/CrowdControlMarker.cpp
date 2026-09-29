@@ -1,4 +1,4 @@
-// Copyright 2026 Silvan Teufel / Teufel-Engineering.com All Rights Reserved.
+﻿// Copyright 2026 Silvan Teufel / Teufel-Engineering.com All Rights Reserved.
 
 #include "Actors/CrowdControlMarker.h"
 #include "Components/PointLightComponent.h"
@@ -20,6 +20,35 @@
 #include "Kismet/KismetSystemLibrary.h"
 #include "DrawDebugHelpers.h"
 #include "TimerManager.h"
+#include "EngineUtils.h"
+#include "HAL/IConsoleManager.h"
+
+/**
+ * Schalter fuer die Diagnosezeilen des Markers ([CCLicht], [CCTakt], Registrierung).
+ *
+ * Die Zeilen bleiben im Code - sie haben den Stroboskopfehler und die leere Erkennung belegt -
+ * laufen aber nicht mehr mit. Mit "rts.cc.marker.diag 1" sind sie sofort wieder da.
+ */
+static TAutoConsoleVariable<int32> CVarRTS_CCMarkerDiag(
+	TEXT("rts.cc.marker.diag"),
+	0,
+	TEXT("1 = Diagnosezeilen des CrowdControl-Markers (Lichtkonfiguration, Feldtakt, Registrierung)."),
+	ECVF_Default);
+
+// Definition der Registrierung aus dem Header.
+TArray<TWeakObjectPtr<ACrowdControlMarker>> ACrowdControlMarker::ActiveFields;
+
+void ACrowdControlMarker::SetDetectedUnits(const TArray<AUnitBase*>& InUnits)
+{
+	DetectedByProcessor.Reset(InUnits.Num());
+	for (AUnitBase* U : InUnits)
+	{
+		if (U)
+		{
+			DetectedByProcessor.Add(U);
+		}
+	}
+}               // TActorIterator fuer die Gegenprobe der Erkennung
 #include "Engine/World.h"
 
 // ---------- file-local gather helpers (the actual SphereOverlap traces) ----------
@@ -167,6 +196,13 @@ void ACrowdControlMarker::InitField(AUnitBase* InOwnerUnit, FName SocketName, EC
 {
 	bIsField = true;
 	OwnerUnit = InOwnerUnit;
+	ActiveFields.AddUnique(this);
+	// Gegenprobe: trennt "nie registriert" von "registriert, aber der Prozessor sieht es nicht".
+	if (CVarRTS_CCMarkerDiag.GetValueOnGameThread() != 0)
+	{
+		UE_LOG(LogTemp, Warning, TEXT("[CCFeld] Marker '%s' registriert, aktive Felder jetzt: %d"),
+			*GetName(), ActiveFields.Num());
+	}
 	Mode = InMode;
 	Shape = InShape;
 	EffectType = InEffectType;
@@ -246,6 +282,20 @@ void ACrowdControlMarker::FieldUpdate()
 	{
 		Destroy(); // EndPlay releases every still-affected unit
 		return;
+	}
+
+	// GEGENPROBE (26.09.2026): zaehlen, wie oft der Feldtakt laeuft.
+	//
+	// Ohne diese Zahl beweisen die wenigen [CCLicht]-Zeilen nichts - sie waeren auch dann wenige,
+	// wenn der Marker sofort gestorben waere. Erst das Verhaeltnis "Feldtakte gegen
+	// Neukonfigurationen" zeigt, dass der Riegel greift und nicht bloss niemand fragt.
+	++FeldtakteGezaehlt;
+	if (CVarRTS_CCMarkerDiag.GetValueOnGameThread() != 0
+		&& (FeldtakteGezaehlt == 1 || FeldtakteGezaehlt % 50 == 0))
+	{
+		UE_LOG(LogTemp, Warning, TEXT("[CCTakt] %s Feldtakt Nr. %d (t=%.2f), Neukonfigurationen bisher: %d"),
+			*GetName(), FeldtakteGezaehlt, GetWorld() ? GetWorld()->GetTimeSeconds() : -1.f,
+			AnwendungenGezaehlt);
 	}
 
 	ServerUpdateField();
@@ -579,9 +629,40 @@ void ACrowdControlMarker::ServerUpdateField()
 	// Clamp the effective lifetime to ~2 update intervals so any user value (even tiny) stays visible.
 	const float DbgDur = FMath::Max(DebugDrawDuration, FMath::Max(0.02f, UpdateInterval) * 2.f + 0.05f);
 
+	// Geometrie fuer den Mass-Prozessor veroeffentlichen. Er laeuft jeden Frame, dieser Takt nur
+	// zehnmal je Sekunde - der Prozessor arbeitet also immer mit den zuletzt gueltigen Werten.
+	FieldGeometry.Origin = Origin;
+	FieldGeometry.Direction = Direction;
+	FieldGeometry.Shape = Shape;
+	FieldGeometry.Radius = R;
+	FieldGeometry.HalfHeight = HH;
+	FieldGeometry.HalfAngleDeg = HA;
+	FieldGeometry.RingInnerFraction = RingInnerFraction;
+	FieldGeometry.MaxTargets = MaxT;
+	FieldGeometry.CasterTeamId = Unit->TeamId;
+	FieldGeometry.Caster = Unit;
+	FieldGeometry.bIgnoreCaster = bIgnoreCaster;
+	FieldGeometry.bIncludeDeadUnits = bIncludeDeadUnits;
+	FieldGeometry.bValid = true;
+
+	// Die Einheiten getroffener Teams laufen OHNE Kollision, deshalb kommt die Liste jetzt aus
+	// dem UMassCrowdControlFieldProcessor statt aus einer Overlap-Abfrage. Der Debug-Zeichner
+	// unten bleibt unveraendert; er zeichnet nur, was die Geometrie beschreibt.
 	TArray<AUnitBase*> Current;
-	DetectUnitsInArea(World, Unit, Origin, Direction, Shape, R, HH, HA, MaxT,
-		RingInnerFraction, ConeTraceSteps, DetectionObjectTypes, bIgnoreCaster, bIncludeDeadUnits, bDebugDraw, DbgDur, Current);
+	Current.Reserve(DetectedByProcessor.Num());
+	for (const TWeakObjectPtr<AUnitBase>& W : DetectedByProcessor)
+	{
+		if (AUnitBase* U = W.Get())
+		{
+			Current.Add(U);
+		}
+	}
+
+	// Frueher stand hier zusaetzlich ein Aufruf von DetectUnitsInArea, nur um die Debug-Formen zu
+	// zeichnen. Der ist raus: er hat je Feldtakt bis zu ConeTraceSteps Kugel-Overlaps ausgeloest,
+	// die seit der Umstellung auf den UMassCrowdControlFieldProcessor ohnehin nichts mehr finden
+	// koennen (die Einheiten laufen ohne Kollision). Die Funktion selbst bleibt - der
+	// AtClick-Pfad der Faehigkeit benutzt sie weiter.
 
 	const bool bMove = (EffectType == ECrowdControlEffectType::DisableMovement || EffectType == ECrowdControlEffectType::DisableBoth);
 	const bool bAttack = (EffectType == ECrowdControlEffectType::DisableAttack || EffectType == ECrowdControlEffectType::DisableBoth);
@@ -746,6 +827,9 @@ void ACrowdControlMarker::ReassertAffected()
 
 void ACrowdControlMarker::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
+	ActiveFields.Remove(this);
+	DetectedByProcessor.Reset();
+
 	if (UWorld* World = GetWorld())
 	{
 		World->GetTimerManager().ClearTimer(UpdateTimer);
@@ -786,6 +870,45 @@ void ACrowdControlMarker::OnRep_Visuals()
 
 void ACrowdControlMarker::ConfigureVisuals()
 {
+	// NUR BEI ECHTER AENDERUNG NEU KONFIGURIEREN (26.09.2026).
+	//
+	// Siehe bVisualsAngewandt im Header: die Lichtsetter markieren jeweils den Renderzustand als
+	// schmutzig, und ConfigureVisuals lief zehnmal je Sekunde. Das war das Flackern - nicht der
+	// Niagara-Neustart, den ich am 25.09. entschaerft habe (der Marker steht auf MarkerMode
+	// LIGHT, der Niagara-Zweig laeuft dort gar nicht).
+	//
+	// Radius und Winkel kommen aus den Talentwerten und bewegen sich im Betrieb kaum; die
+	// Toleranz von 0,5 uu bzw. 0,1 Grad faengt reines Gleitkommazittern ab.
+	if (bVisualsAngewandt
+		&& AngewandterModus == Mode
+		&& AngewandteForm == Shape
+		&& FMath::IsNearlyEqual(AngewandterRadius, Radius, 0.5f)
+		&& FMath::IsNearlyEqual(AngewandterHalbwinkel, HalfAngleDeg, 0.1f)
+		&& FMath::IsNearlyEqual(AngewandteIntensitaet, LightIntensity, 0.5f)
+		&& AngewandteFarbe.Equals(MarkerColor, 0.002f))
+	{
+		return;
+	}
+
+	// DIAGNOSE (26.09.2026): zaehlen, wie oft wirklich neu konfiguriert wird.
+	//
+	// Ohne diese Zeile ist "das Flackern ist weg" nicht von "der Riegel greift nicht" zu
+	// trennen. Vorher waren es zehn Durchlaeufe je Sekunde; bleibt die Zahl je Marker bei ein
+	// bis zwei, ist die Ursache belegt beseitigt.
+	++AnwendungenGezaehlt;
+	UE_CLOG(CVarRTS_CCMarkerDiag.GetValueOnGameThread() != 0, LogTemp, Warning,
+		TEXT("[CCLicht] %s konfiguriert (Nr. %d, t=%.2f): Modus=%d Form=%d Radius=%.0f Winkel=%.1f Intensitaet=%.0f"),
+		*GetName(), AnwendungenGezaehlt, GetWorld() ? GetWorld()->GetTimeSeconds() : -1.f,
+		(int32)Mode, (int32)Shape, Radius, HalfAngleDeg, LightIntensity);
+
+	bVisualsAngewandt = true;
+	AngewandterModus = Mode;
+	AngewandteForm = Shape;
+	AngewandterRadius = Radius;
+	AngewandterHalbwinkel = HalfAngleDeg;
+	AngewandteIntensitaet = LightIntensity;
+	AngewandteFarbe = MarkerColor;
+
 	const bool bWantLight = (Mode == ECrowdControlMarkerMode::Light || Mode == ECrowdControlMarkerMode::Both);
 	const bool bWantVFX = (Mode == ECrowdControlMarkerMode::VFX || Mode == ECrowdControlMarkerMode::Both);
 	const bool bCone = (Shape == ECrowdControlShape::Cone);
@@ -850,7 +973,21 @@ void ACrowdControlMarker::ConfigureVisuals()
 			NiagaraComp->SetVisibility(true);
 			if (NiagaraComp->GetAsset())
 			{
-				NiagaraComp->Activate(true);
+				// NUR STARTEN, WENN ES NICHT SCHON LAEUFT (25.09.2026).
+				//
+				// Hier stand Activate(true) - das true ist bReset, also ein NEUSTART des Systems.
+				// ConfigureVisuals laeuft aber nicht einmalig, sondern bei jedem FieldUpdate, und
+				// dessen Timer steht auf FMath::Max(0.02f, UpdateInterval) - im Grenzfall 50-mal
+				// je Sekunde. Das Partikelsystem wurde dadurch 50-mal je Sekunde neu gestartet
+				// und flackerte stroboskopartig.
+				//
+				// Die Parameter darueber (Radius, Farbe, Skalierung) werden weiterhin bei jedem
+				// Takt nachgezogen - die sind billig und sollen dem Feld folgen. Nur der Neustart
+				// gehoert einmalig an den Anfang.
+				if (!NiagaraComp->IsActive())
+				{
+					NiagaraComp->Activate(false);
+				}
 			}
 		}
 		else
@@ -940,6 +1077,43 @@ void ACrowdControlMarker::DetectUnitsInArea(UWorld* World, AUnitBase* Caster, co
 	{
 		if (MaxTargets > 0 && OutUnits.Num() >= MaxTargets) break;
 		OutUnits.Add(S.Unit);
+	}
+
+	// GEGENPROBE (26.09.2026): warum findet das Feld niemanden?
+	//
+	// Gemessen wurden 424 Feldtakte mit durchgehend detected=0. Das kann zweierlei heissen:
+	// es steht wirklich kein Gegner im Kegel, ODER die Erkennung sieht ihn nicht. Der Verdacht
+	// ist das Zweite: sowohl die Kandidatensuche (Aktor-Kollision) als auch die Filter oben
+	// arbeiten mit GetActorLocation(). Bei Mass-Einheiten bleibt der Aktor haeufig stehen,
+	// waehrend die sichtbare Einheit laengst woanders ist - deshalb wird hier beides
+	// nebeneinander gezaehlt. Weichen die Zahlen voneinander ab, ist die Ursache belegt.
+	if (bInDebugDraw)
+	{
+		int32 EnemiesByActor = 0;
+		int32 EnemiesByMass = 0;
+		int32 ActorMassApart = 0;
+		for (TActorIterator<AUnitBase> It(World); It; ++It)
+		{
+			AUnitBase* U = *It;
+			if (!U || U == Caster || U->TeamId == CasterTeam) continue;
+			if (U->GetUnitState() == UnitData::Dead) continue;
+
+			const FVector ActorPos = U->GetActorLocation();
+			const FVector MassPos = U->GetMassActorLocation();
+			if (FVector::Dist2D(ActorPos, Origin) <= InRadius) ++EnemiesByActor;
+			if (FVector::Dist2D(MassPos, Origin) <= InRadius) ++EnemiesByMass;
+			if (FVector::Dist(ActorPos, MassPos) > 500.f) ++ActorMassApart;
+		}
+
+		static int32 SightLogCounter = 0;
+		++SightLogCounter;
+		if (SightLogCounter == 1 || SightLogCounter % 50 == 0)
+		{
+			UE_LOG(LogTemp, Warning,
+				TEXT("[CCSicht] Nr.%d Kandidaten=%d ausgewaehlt=%d | Feinde in R=%.0f: nach Aktor=%d nach Mass=%d | Aktor/Mass weiter als 500 auseinander: %d"),
+				SightLogCounter, Candidates.Num(), OutUnits.Num(), InRadius,
+				EnemiesByActor, EnemiesByMass, ActorMassApart);
+		}
 	}
 
 	if (bInDebugDraw)

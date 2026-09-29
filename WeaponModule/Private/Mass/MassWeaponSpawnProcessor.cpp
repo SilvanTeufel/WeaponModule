@@ -10,7 +10,30 @@
 #include "Actors/Waypoint.h"
 #include "Mass/UnitMassTag.h"
 #include "Engine/World.h"
+#include "Settings/WeaponModuleSettings.h"
 #include "EngineUtils.h"
+#include "HAL/IConsoleManager.h"
+
+/**
+ * Diagnose fuer das Erwachen und Verschwinden der Camps.
+ *
+ * Anlass ist die Meldung, Camps im Prologue verschwaenden schon kurz hinter dem Wegpunkt.
+ * Bei den eingestellten Radien (12000 Aktivierung, +8000 Hysterese) kann das eigentlich nicht
+ * sein - deshalb muss die Messung ZWEI Erklaerungen trennen koennen:
+ *
+ *   (a) Das Camp despawnt wirklich. Dann steht hier eine [Camp]-Zeile mit dem verwendeten
+ *       Radius und dem Abstand des naechsten Gegners.
+ *   (b) Die Einheiten bleiben stehen und werden nur AUSGEBLENDET (Nebel des Krieges, Sicht-
+ *       radius). Dann verschwinden sie im Bild, OHNE dass hier eine Zeile erscheint.
+ *
+ * Bleibt das Log also still, waehrend die Einheiten verschwinden, ist der Camp-Radius als
+ * Ursache widerlegt und es ist die Sichtbarkeit.
+ */
+static TAutoConsoleVariable<int32> CVarRTS_CampsDiag(
+	TEXT("rts.camps.diag"),
+	0,
+	TEXT("1 = meldet Erwachen und Verschwinden der Camps mit Radius und Gegnerabstand."),
+	ECVF_Default);
 
 UMassWeaponSpawnProcessor::UMassWeaponSpawnProcessor()
 {
@@ -32,7 +55,14 @@ void UMassWeaponSpawnProcessor::ConfigureQueries(const TSharedRef<FMassEntityMan
 void UMassWeaponSpawnProcessor::Execute(FMassEntityManager& EntityManager, FMassExecutionContext& Context)
 {
 	TimeSinceLastRun += Context.GetDeltaTimeSeconds();
-	if (TimeSinceLastRun < ExecutionInterval)
+
+	// Pruefabstand ebenfalls aus den Projekteinstellungen.
+	const UWeaponModuleSettings* IntervallEinstellungen = GetDefault<UWeaponModuleSettings>();
+	const float PruefAbstand = (IntervallEinstellungen && IntervallEinstellungen->CampCheckInterval > 0.f)
+		? IntervallEinstellungen->CampCheckInterval
+		: ExecutionInterval;
+
+	if (TimeSinceLastRun < PruefAbstand)
 	{
 		return;
 	}
@@ -80,13 +110,30 @@ void UMassWeaponSpawnProcessor::Execute(FMassEntityManager& EntityManager, FMass
 		FVector Loc = Waypoint->GetActorLocation();
 		int32 MyTeamId = SpawnData.SpawnParams.TeamId;
 		
+		// Radien aus den Projekteinstellungen, damit sie ohne Neubau justierbar bleiben.
+		// Faellt die Einstellung aus, gelten die Werte, die ScanWaypoints gesetzt hat.
+		const UWeaponModuleSettings* Einstellungen = GetDefault<UWeaponModuleSettings>();
+		const float AktivRadius = (Einstellungen && Einstellungen->CampActivationRadius > 0.f)
+			? Einstellungen->CampActivationRadius
+			: SpawnData.ActivationRadius;
+
 		float MinDist = -1.0f;
-		bool bEnemyInSpawnRadius = CheckForEnemiesInRadius(Loc, SpawnData.ActivationRadius, MyTeamId, UnitsInfo, &MinDist);
+		bool bEnemyInSpawnRadius = CheckForEnemiesInRadius(Loc, AktivRadius, MyTeamId, UnitsInfo, &MinDist);
 
 		if (bEnemyInSpawnRadius)
 		{
 			if (!SpawnData.bIsActive)
 			{
+				// DIAGNOSE (bleibt stehen bis abbestellt), schaltbar ueber rts.camps.diag 1.
+				// Das Gegenstueck zur Verschwinde-Zeile: erst beide zusammen zeigen, wie weit ein
+				// Camp tatsaechlich traegt und ob es zwischen beiden hin und her springt.
+				if (CVarRTS_CampsDiag.GetValueOnGameThread() != 0)
+				{
+					UE_LOG(LogTemp, Warning,
+						TEXT("[Camp] ERWACHT: Wegpunkt %s, Aktivierungsradius %.0f, naechster Gegner %.0f uu, ")
+						TEXT("%d Einheiten im Mass-Bestand, Team %d"),
+						*Waypoint->GetName(), AktivRadius, MinDist, UnitsInfo.Num(), MyTeamId);
+				}
 				ExecuteSpawn(SpawnData, GameMode, Loc, World);
 			}
 			else
@@ -102,11 +149,27 @@ void UMassWeaponSpawnProcessor::Execute(FMassEntityManager& EntityManager, FMass
 		}
 		else if (SpawnData.bIsActive)
 		{
-			float DespawnRadius = SpawnData.ActivationRadius + DespawnThreshold;
+			// Die Hysterese: das Camp verschwindet erst deutlich weiter draussen, als es erwacht.
+			// Frueher waren das 200 Einheiten auf 5000 Aktivierungsradius - vier Prozent. Wer sich
+			// zweihundert Einheiten vom Rand wegbewegte, liess das Camp verschwinden, ein Schritt
+			// zurueck liess es neu entstehen. Das setzte die Einheiten jedes Mal neu auf.
+			const float ZusatzRadius = (Einstellungen && Einstellungen->CampDespawnExtraRadius >= 0.f)
+				? Einstellungen->CampDespawnExtraRadius
+				: DespawnThreshold;
+			float DespawnRadius = AktivRadius + ZusatzRadius;
 			bool bEnemyInDespawnRadius = CheckForEnemiesInRadius(Loc, DespawnRadius, MyTeamId, UnitsInfo, &MinDist);
 			
 			if (!bEnemyInDespawnRadius)
 			{
+				// DIAGNOSE (bleibt stehen bis abbestellt), schaltbar ueber rts.camps.diag 1.
+				if (CVarRTS_CampsDiag.GetValueOnGameThread() != 0)
+				{
+					UE_LOG(LogTemp, Warning,
+						TEXT("[Camp] VERSCHWINDET: Wegpunkt %s, Despawnradius %.0f (Aktivierung %.0f + Hysterese %.0f), ")
+						TEXT("naechster Gegner %.0f uu, %d Einheiten im Mass-Bestand, Team %d"),
+						*Waypoint->GetName(), DespawnRadius, AktivRadius, ZusatzRadius,
+						MinDist, UnitsInfo.Num(), MyTeamId);
+				}
 				ExecuteDespawn(SpawnData);
 			}
 		}

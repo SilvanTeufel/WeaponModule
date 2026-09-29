@@ -1,4 +1,4 @@
-// Copyright 2026 Silvan Teufel / Teufel-Engineering.com All Rights Reserved.
+﻿// Copyright 2026 Silvan Teufel / Teufel-Engineering.com All Rights Reserved.
 
 #pragma once
 
@@ -16,6 +16,32 @@ class WEAPONMODULE_API UWeaponHUDWidget : public UUserWidget
 
 public:
 	virtual void NativeConstruct() override;
+
+	/**
+	 * Blendet das Siegziel fuer WinConditionDisplaySeconds ein.
+	 *
+	 * Dasselbe wie der GOAL-Knopf im TaggedUnitSelector. Das Ausblenden uebernimmt
+	 * AExtendedCameraBase::ShowWinConditionWidget per Zeitgeber.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Weapon|UI")
+	void ShowWinCondition();
+
+	/** Wie lange der Knopf das Siegziel stehen laesst. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Weapon|UI")
+	float WinConditionDisplaySeconds = 12.f;
+
+protected:
+	/**
+	 * BindWidgetOptional, nicht BindWidget: ein Waffen-HUD ohne diesen Knopf muss weiter
+	 * kompilieren.
+	 */
+	UPROPERTY(meta = (BindWidgetOptional))
+	class UButton* WinConditionButton;
+
+	UFUNCTION()
+	void HandleWinConditionClicked();
+
+public:
 
 	UFUNCTION(BlueprintCallable, Category = "Weapon|UI")
 	void UpdateWidget(class AUnitBase* Unit);

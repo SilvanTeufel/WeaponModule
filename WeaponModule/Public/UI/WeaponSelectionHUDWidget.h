@@ -1,4 +1,4 @@
-// Copyright 2026 Silvan Teufel / Teufel-Engineering.com All Rights Reserved.
+﻿// Copyright 2026 Silvan Teufel / Teufel-Engineering.com All Rights Reserved.
 
 #pragma once
 
@@ -21,6 +21,7 @@ class WEAPONMODULE_API UWeaponSelectionHUDWidget : public UUserWidget
 
 public:
 	virtual void NativeConstruct() override;
+
 	virtual void NativeDestruct() override;
 	virtual void SynchronizeProperties() override;
 

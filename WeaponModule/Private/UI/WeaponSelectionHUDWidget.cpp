@@ -1,6 +1,8 @@
-// Copyright 2026 Silvan Teufel / Teufel-Engineering.com All Rights Reserved.
+﻿// Copyright 2026 Silvan Teufel / Teufel-Engineering.com All Rights Reserved.
 
 #include "UI/WeaponSelectionHUDWidget.h"
+#include "Components/Button.h"
+#include "Characters/Camera/ExtendedCameraBase.h"
 #include "UI/WeaponTalentWidget.h"
 #include "UI/WeaponEffectTalentWidget.h"
 #include "UI/EffectAreaTalentWidget.h"
@@ -27,6 +29,7 @@ void UWeaponSelectionHUDWidget::NativeConstruct()
 {
 	Super::NativeConstruct();
 	CreateHUDWidgets();
+
 }
 
 void UWeaponSelectionHUDWidget::NativeDestruct()

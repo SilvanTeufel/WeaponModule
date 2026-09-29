@@ -1,4 +1,4 @@
-// Copyright 2026 Silvan Teufel / Teufel-Engineering.com All Rights Reserved.
+﻿// Copyright 2026 Silvan Teufel / Teufel-Engineering.com All Rights Reserved.
 
 #pragma once
 
@@ -76,6 +76,44 @@ public:
 	/** Configure and start the continuous flashlight field, attached to and following OwnerUnit.
 	 *  Attaches to the owner's skeletal mesh at SocketName (e.g. "rightHandSocket") if present,
 	 *  otherwise falls back to the root component with a LightHeightOffset. */
+	/**
+	 * Geometrie eines laufenden Feldes - der Mass-Prozessor liest sie hier ab.
+	 *
+	 * Bewusst KEIN USTRUCT: es geht nur zwischen C++-Seiten hin und her, wird nicht repliziert
+	 * und taucht in keinem Blueprint auf.
+	 */
+	struct FCrowdControlFieldGeometry
+	{
+		FVector Origin = FVector::ZeroVector;
+		FVector Direction = FVector::ForwardVector;
+		ECrowdControlShape Shape = ECrowdControlShape::Sphere;
+		float Radius = 0.f;
+		float HalfHeight = 0.f;
+		float HalfAngleDeg = 0.f;
+		float RingInnerFraction = 0.5f;
+		int32 MaxTargets = 0;
+		int32 CasterTeamId = -1;
+		TWeakObjectPtr<AUnitBase> Caster;
+		bool bIgnoreCaster = true;
+		bool bIncludeDeadUnits = false;
+		bool bValid = false;
+	};
+
+	/** Alle laufenden Feld-Marker. Der Prozessor holt sich hier seine Arbeitsliste. */
+	static const TArray<TWeakObjectPtr<ACrowdControlMarker>>& GetActiveFields() { return ActiveFields; }
+
+	/** Geometrie des laufenden Feldes, je Feldtakt neu veroeffentlicht. */
+	const FCrowdControlFieldGeometry& GetFieldGeometry() const { return FieldGeometry; }
+
+	/**
+	 * Ergebnis des Prozessors uebernehmen. Ersetzt die fruehere Kollisionsabfrage.
+	 *
+	 * Warum ueberhaupt: die Einheiten laufen mit ABGESCHALTETER Kollision (so gewollt), deshalb
+	 * fand SphereOverlapActors grundsaetzlich niemanden - gemessen 359 Feldtakte mit detected=0,
+	 * waehrend 4-5 Gegner im Radius standen.
+	 */
+	void SetDetectedUnits(const TArray<AUnitBase*>& InUnits);
+
 	void InitField(AUnitBase* InOwnerUnit, FName SocketName, ECrowdControlMarkerMode InMode, ECrowdControlShape InShape, ECrowdControlEffectType InEffectType,
 		bool bInFreezeUnits, float InRingInnerFraction, int32 InConeTraceSteps, const TArray<TEnumAsByte<EObjectTypeQuery>>& InObjectTypes,
 		bool bInIgnoreCaster, bool bInIncludeDeadUnits, const FLinearColor& InColor, float InLightIntensity,
@@ -193,6 +231,36 @@ protected:
 
 	void ConfigureVisuals();
 
+	/**
+	 * Zuletzt angewandter Sichtbarkeitszustand - gegen das Stroboskop.
+	 *
+	 * ConfigureVisuals laeuft bei JEDEM FieldUpdate, also mit FMath::Max(0.02f, UpdateInterval);
+	 * am CC-Marker steht UpdateInterval auf 0,1, das sind zehn Durchlaeufe je Sekunde. Jeder davon
+	 * rief SetAttenuationRadius, SetOuterConeAngle, SetSourceRadius, SetSoftSourceRadius und
+	 * SetLightFalloffExponent - und jeder dieser Setter markiert den Renderzustand des Lichts als
+	 * schmutzig, sodass er neu aufgebaut wird. Zehnmal je Sekunde ein neu aufgebautes Spotlight
+	 * ist genau das gemeldete extreme Flackern.
+	 *
+	 * Die Werte aendern sich im Betrieb so gut wie nie (Radius und Winkel haengen an den
+	 * Talentwerten der Einheit). Deshalb wird gemerkt, was zuletzt angewandt wurde, und nur bei
+	 * echter Aenderung neu konfiguriert.
+	 *
+	 * bVisualsAngewandt sorgt dafuer, dass der erste Durchlauf immer greift.
+	 */
+	/** Diagnose: wie oft der Feldtakt gelaufen ist. Gegenprobe zu [CCLicht]. Siehe [CCTakt]. */
+	int32 FeldtakteGezaehlt = 0;
+
+	/** Diagnose: wie oft ConfigureVisuals tatsaechlich durchgelaufen ist. Siehe [CCLicht]. */
+	int32 AnwendungenGezaehlt = 0;
+
+	bool bVisualsAngewandt = false;
+	ECrowdControlMarkerMode AngewandterModus = ECrowdControlMarkerMode::None;
+	ECrowdControlShape AngewandteForm = ECrowdControlShape::Sphere;
+	float AngewandterRadius = -1.f;
+	float AngewandterHalbwinkel = -1.f;
+	float AngewandteIntensitaet = -1.f;
+	FLinearColor AngewandteFarbe = FLinearColor::Black;
+
 	/** Server: re-detect + apply/release effects on enter/exit, and refresh talent-tuned values. */
 	void ServerUpdateField();
 
@@ -249,6 +317,15 @@ private:
 
 	// Server-only; weak pointers auto-null on destruction so no UPROPERTY/GC keepalive is needed
 	// (and TSet<TWeakObjectPtr> is not a valid UPROPERTY container anyway).
+	/** Registrierung fuer den Prozessor - gefuellt in InitField, geleert in EndPlay. */
+	static TArray<TWeakObjectPtr<ACrowdControlMarker>> ActiveFields;
+
+	/** Vom Prozessor gefundene Einheiten; ServerUpdateField wertet sie aus. */
+	TArray<TWeakObjectPtr<AUnitBase>> DetectedByProcessor;
+
+	/** Aktuelle Geometrie fuer den Prozessor. */
+	FCrowdControlFieldGeometry FieldGeometry;
+
 	TSet<TWeakObjectPtr<AUnitBase>> AffectedUnits;
 
 	// Last world time each affected unit was actually detected inside the field (release hysteresis).

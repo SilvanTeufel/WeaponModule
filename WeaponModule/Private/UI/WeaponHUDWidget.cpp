@@ -1,6 +1,8 @@
-// Copyright 2026 Silvan Teufel / Teufel-Engineering.com All Rights Reserved.
+﻿// Copyright 2026 Silvan Teufel / Teufel-Engineering.com All Rights Reserved.
 
 #include "UI/WeaponHUDWidget.h"
+#include "Components/Button.h"
+#include "Characters/Camera/ExtendedCameraBase.h"
 #include "Abilities/WeaponAttributeSet.h"
 #include "Components/WeaponComponent.h"
 #include "GAS/AttributeSetBase.h"
@@ -19,6 +21,11 @@
 void UWeaponHUDWidget::NativeConstruct()
 {
 	Super::NativeConstruct();
+
+	if (WinConditionButton)
+	{
+		WinConditionButton->OnClicked.AddUniqueDynamic(this, &UWeaponHUDWidget::HandleWinConditionClicked);
+	}
 	if (ToggleTalentButton)
 	{
 		ToggleTalentButton->OnClicked.AddDynamic(this, &UWeaponHUDWidget::OnToggleTalentClicked);
@@ -482,4 +489,19 @@ UAbilitySystemComponent* UWeaponHUDWidget::GetSelectedUnitASC() const
 		}
 	}
 	return nullptr;
+}
+
+
+void UWeaponHUDWidget::ShowWinCondition()
+{
+	const APlayerController* PC = GetOwningPlayer();
+	if (AExtendedCameraBase* Camera = PC ? Cast<AExtendedCameraBase>(PC->GetPawn()) : nullptr)
+	{
+		Camera->ShowWinConditionWidget(WinConditionDisplaySeconds);
+	}
+}
+
+void UWeaponHUDWidget::HandleWinConditionClicked()
+{
+	ShowWinCondition();
 }

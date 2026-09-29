@@ -7,10 +7,25 @@
 #include "AbilitySystemComponent.h"
 #include "MassEntityTypes.h"
 #include "Actors/Projectile.h"
+#include "Components/WeaponComponent.h"
+#include "Controller/PlayerController/ControllerBase.h"
+#include "Engine/World.h"
+#include "UI/NoAmmoWarningWidget.h"
+#include "Animation/AnimMontage.h"
 
 UShootAbility::UShootAbility()
 {
 	InstancingPolicy = EGameplayAbilityInstancingPolicy::InstancedPerActor;
+
+	// Schiessen ist KEIN Cast: die Faehigkeit feuert auf einem Timer und endet erst beim Loslassen.
+	// Mit bUseCastingFallbackProcessor zwingt UGameplayAbilityBase::ActivateAbility die Einheit in
+	// den Casting-Zustand, und AGASUnit::EnforceCastingInvariant zieht sie alle 0,5 s dorthin
+	// zurueck, solange die Ability laeuft. Die Einheit steht dann die ganze Feuerdauer in Casting -
+	// und Casting sperrt die Bewegung, auch wenn FWeaponData::bCanFireWhileMoving gesetzt ist.
+	// Genau das ist am 21.08.2026 passiert (Prologue-Schiff liess sich beim Schiessen nicht mehr
+	// bewegen). Hier explizit gesetzt, damit der richtige Wert nicht von einem Kind-Blueprint
+	// abhaengt.
+	bUseCastingFallbackProcessor = false;
 }
 
 // ================================================================================================
@@ -26,15 +41,101 @@ void UShootAbility::ActivateAbility(const FGameplayAbilitySpecHandle Handle,
                                     const FGameplayAbilityActivationInfo ActivationInfo,
                                     const FGameplayEventData* TriggerEventData)
 {
-	if (UWeaponComponent* WeaponComp = GetWeaponComponent())
+	// LUX-ANPASSUNG (28.08.2026) - nur noch fuer Faehigkeiten, die wirklich die Waffe abfeuern.
+	// Silvan: "Ich kann mich immer noch bewegen waehrend die GranatenAbility aktiv ist."
+	// Ursache: BP_GranadeAbility_Lux ERBT von UShootAbility (wegen Waffe/Munition/Projektil), ist
+	// aber kein Schuss. Die Zuweisung unten hat sein im Blueprint gesetztes
+	// bStopMovementOnActivation=true bei jeder Aktivierung auf false gezogen, weil die getragene
+	// Waffe (Rifle) bCanFireWhileMoving=true hat - die Bewegungssperre konnte also nie greifen.
+	// bMovementRuleFromWeapon steht standardmaessig an, bestehendes Schiessverhalten bleibt gleich.
+	if (bMovementRuleFromWeapon)
 	{
-		const FWeaponData& Data = WeaponComp->GetCurrentWeaponData();
-		bStopMovementOnActivation = !Data.bCanFireWhileMoving;
+		if (UWeaponComponent* WeaponComp = GetWeaponComponent())
+		{
+			const FWeaponData& Data = WeaponComp->GetCurrentWeaponData();
+			bStopMovementOnActivation = !Data.bCanFireWhileMoving;
+		}
+	}
+
+	// Verbose, nicht Log: das feuert bei jedem Schuss-Auslösen. Zum Nachsehen, welcher Wert
+	// wirklich gilt: LogTemp auf Verbose stellen (Konsole: "log LogTemp Verbose").
+	UE_LOG(LogTemp, Verbose, TEXT("[BewegungsRegel] %s WaffenRegel=%d StopBewegung=%d"),
+		*GetClass()->GetName(), bMovementRuleFromWeapon ? 1 : 0, bStopMovementOnActivation ? 1 : 0);
+
+	// ============================================================================================
+	// Bei leerem Magazin nicht in Schussrichtung drehen (22.08.2026)
+	//
+	// Ohne Munition bricht die Faehigkeit sofort wieder ab und wird beim naechsten Tastendruck
+	// erneut gestartet. Wer sich dabei vorwaerts bewegt, sieht ein Zittern: die Einheit wird im
+	// Wechsel zur Maus gedreht und wieder freigegeben. Deshalb wird das Drehen hier abgeschaltet,
+	// solange kein Schuss im Magazin ist.
+	//
+	// Wie bStopMovementOnActivation oben muss das VOR dem Super-Aufruf stehen - dort wird das
+	// Flag ausgewertet und der Mass-Tag gesetzt.
+	//
+	// Die Vorgabe aus dem Blueprint wird einmalig gesichert, damit sie nach dem Nachladen
+	// unveraendert zurueckkehrt.
+	// ============================================================================================
+	if (!bRotateVorgabeGesichert)
+	{
+		bRotateUnitsToMouseVorgabe = bRotateUnitsToMouse;
+		bRotateVorgabeGesichert = true;
+	}
+	bRotateUnitsToMouse = bRotateUnitsToMouseVorgabe && HasAmmo();
+
+	WarnIfOutOfAmmo();
+
+	// Vor Super, damit das Zielbild schon steht, wenn das Blueprint seine Arbeit aufnimmt.
+	// Ohne gesetzte WindupMontage passiert hier nichts - bestehendes Verhalten bleibt gleich.
+	bShootMontageRunning = false;
+	if (bAutoPlayWindupMontage)
+	{
+		PlayWindupMontage();
 	}
 
 	Super::ActivateAbility(Handle, ActorInfo, ActivationInfo, TriggerEventData);
 }
+
+bool UShootAbility::HasAmmo() const
+{
+	const UWeaponAttributeSet* WeaponAttributes = GetWeaponAttributeSet();
+	return WeaponAttributes && WeaponAttributes->GetAmmo() >= 1.0f;
+}
 // ===================== ENDE LUX-ANPASSUNG =======================================================
+
+// ================================================================================================
+// Warnung bei leerem Magazin.
+//
+// Bewusst rein zusaetzlich: die Faehigkeit wird NICHT abgebrochen. Was bei leerem Magazin
+// passiert (nachladen, nichts tun), entscheidet weiterhin der Blueprint - hier kommt nur die
+// Rueckmeldung an den Spieler dazu. Beschraenkt auf die Kamera-Einheit des lokalen Spielers:
+// bei KI- oder fremden Einheiten waere eine Bildschirmwarnung sinnlos.
+// ================================================================================================
+void UShootAbility::WarnIfOutOfAmmo()
+{
+	const UWeaponAttributeSet* WeaponAttributes = GetWeaponAttributeSet();
+	if (!WeaponAttributes || WeaponAttributes->GetAmmo() >= 1.0f)
+	{
+		return;
+	}
+
+	const AActor* Avatar = GetAvatarActorFromActorInfo();
+	const UWorld* World = Avatar ? Avatar->GetWorld() : nullptr;
+	if (!World)
+	{
+		return;
+	}
+
+	for (FConstPlayerControllerIterator It = World->GetPlayerControllerIterator(); It; ++It)
+	{
+		const AControllerBase* Controller = Cast<AControllerBase>(It->Get());
+		if (Controller && Controller->IsLocalController() && Controller->CameraUnitWithTag == Avatar)
+		{
+			UNoAmmoWarningWidget::ShowForLocalPlayer(Avatar);
+			return;
+		}
+	}
+}
 
 bool UShootAbility::GetShootInfo(TSubclassOf<class AProjectile>& OutProjectileClass, FWeaponData& OutWeaponData, float& OutExtraDamage, int32& OutMaxPiercedTargets, TSubclassOf<class UGameplayEffect>& OutSelectedEffect, TSubclassOf<class UGameplayEffect>& OutSelectedEffect2, TSubclassOf<class UGameplayEffect>& OutSelectedEffect3)
 {
@@ -195,7 +296,11 @@ void UShootAbility::ApplyCooldown(const FGameplayAbilitySpecHandle Handle, const
 			if (WeaponComp)
 			{
 				const FWeaponData& Data = WeaponComp->GetCurrentWeaponData();
-				float Duration = Data.CooldownTime;
+				// Eigene Abklingzeit der Faehigkeit geht vor der Waffenzeit. Siehe
+				// AbilityCooldownOverrideSeconds in der .h.
+				float Duration = (AbilityCooldownOverrideSeconds > 0.f)
+					? AbilityCooldownOverrideSeconds
+					: Data.CooldownTime;
 
 				UWeaponAttributeSet* WeaponAttributes = GetWeaponAttributeSet();
 				if (WeaponAttributes)
@@ -203,9 +308,12 @@ void UShootAbility::ApplyCooldown(const FGameplayAbilitySpecHandle Handle, const
 					Duration *= WeaponAttributes->GetCooldownMultiplier();
 				}
 				
-				if (Data.WeaponTag.IsValid())
+				// Eigener Tag der Faehigkeit geht vor dem WaffenTag - siehe AbilityCooldownTag.
+				const FGameplayTag EffectiveCooldownTag =
+					AbilityCooldownTag.IsValid() ? AbilityCooldownTag : Data.WeaponTag;
+				if (EffectiveCooldownTag.IsValid())
 				{
-					SpecHandle.Data->DynamicGrantedTags.AddTag(Data.WeaponTag);
+					SpecHandle.Data->DynamicGrantedTags.AddTag(EffectiveCooldownTag);
 				}
 
 				if (SpecHandle.Data->Def && SpecHandle.Data->Def->DurationPolicy != EGameplayEffectDurationType::Instant)
@@ -258,7 +366,11 @@ void UShootAbility::GetCooldownTimeRemainingAndDuration(FGameplayAbilitySpecHand
 	if (ASC && WeaponComp)
 	{
 		const FWeaponData& Data = WeaponComp->GetCurrentWeaponData();
-		Duration = Data.CooldownTime;
+		// Muss dieselbe Quelle benutzen wie ApplyCooldown, sonst zeigt das HUD eine andere
+		// Zahl an, als tatsaechlich laeuft.
+		Duration = (AbilityCooldownOverrideSeconds > 0.f)
+			? AbilityCooldownOverrideSeconds
+			: Data.CooldownTime;
 
 		UWeaponAttributeSet* WeaponAttributes = const_cast<UWeaponAttributeSet*>(ASC->GetSet<UWeaponAttributeSet>());
 		if (WeaponAttributes)
@@ -266,7 +378,8 @@ void UShootAbility::GetCooldownTimeRemainingAndDuration(FGameplayAbilitySpecHand
 			Duration *= WeaponAttributes->GetCooldownMultiplier();
 		}
 
-		FGameplayTag WeaponTag = Data.WeaponTag;
+		// Muss denselben Tag abfragen, den ApplyCooldown vergeben hat.
+		FGameplayTag WeaponTag = AbilityCooldownTag.IsValid() ? AbilityCooldownTag : Data.WeaponTag;
 		if (WeaponTag.IsValid())
 		{
 			// Wir suchen gezielt nach Effekten, die das Tag dieser spezifischen Waffe haben
@@ -293,6 +406,12 @@ const FGameplayTagContainer* UShootAbility::GetCooldownTags() const
 	TempCooldownTags.Reset();
 	if (IsInstantiated())
 	{
+		// Eigener Tag zuerst: nur so sperren zwei Faehigkeiten derselben Waffe getrennt.
+		if (AbilityCooldownTag.IsValid())
+		{
+			TempCooldownTags.AddTag(AbilityCooldownTag);
+			return &TempCooldownTags;
+		}
 		if (UWeaponComponent* WeaponComp = GetWeaponComponent())
 		{
 			FGameplayTag WeaponTag = WeaponComp->GetCurrentWeaponData().WeaponTag;
@@ -357,4 +476,63 @@ void UShootAbility::SynchronizeContinuousCooldown()
 			}
 		}
 	}
+}
+
+// ================================================================================================
+// Montages fuer Schuss- und Wurf-Faehigkeiten.
+//
+// Der Weg ist derselbe wie beim Nachladen und bei der GranatenAbility in Lux:
+// UGameplayAbilityBase::PlayMontageOnAvatar spielt ueber den AbilitySystemComponent, GAS traegt
+// die Montage in RepAnimMontageInfo ein und repliziert sie an jeden Client, der die Einheit sieht.
+// PlayAnimMontage am Character bliebe rein lokal, ein eigener Multicast waere ein Ereignis statt
+// eines Zustands und wuerde spaeter dazukommende Clients nicht erreichen.
+//
+// Beide Montages laufen im selben Slot, die zweite loest die erste also ab - das ist der Wechsel
+// vom Ziel- auf das Wurfbild und braucht kein Stoppen dazwischen.
+// ================================================================================================
+void UShootAbility::PlayWindupMontage()
+{
+	if (!WindupMontage)
+	{
+		return;
+	}
+	const float Dauer = PlayMontageOnAvatar(WindupMontage, WindupMontagePlayRate, WindupMontageStartSection);
+	bShootMontageRunning = bShootMontageRunning || Dauer > 0.f;
+}
+
+void UShootAbility::PlayFireMontage()
+{
+	if (!FireMontage)
+	{
+		return;
+	}
+	const float Dauer = PlayMontageOnAvatar(FireMontage, FireMontagePlayRate, FireMontageStartSection);
+	bShootMontageRunning = bShootMontageRunning || Dauer > 0.f;
+}
+
+void UShootAbility::StopShootMontage()
+{
+	// Nur abbrechen, was diese Faehigkeit selbst gestartet hat: StopMontageOnAvatar geht ueber
+	// CurrentMontageStop und wuerde sonst eine beliebige andere Animation der Einheit kappen.
+	if (!bShootMontageRunning)
+	{
+		return;
+	}
+	StopMontageOnAvatar(ShootMontageBlendOutTime);
+	bShootMontageRunning = false;
+}
+
+void UShootAbility::EndAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo,
+	const FGameplayAbilityActivationInfo ActivationInfo, bool bReplicateEndAbility, bool bWasCancelled)
+{
+	// Nur beim Abbruch ausblenden. Bei einem regulaeren Ende ist das Wurf- bzw. Schussbild
+	// entweder durch, oder das Blueprint beendet die Faehigkeit direkt nach dem Ausloesen -
+	// dann wuerde ein Ausblenden hier die Animation in dem Moment kappen, in dem sie beginnt.
+	if (bWasCancelled)
+	{
+		StopShootMontage();
+	}
+	bShootMontageRunning = false;
+
+	Super::EndAbility(Handle, ActorInfo, ActivationInfo, bReplicateEndAbility, bWasCancelled);
 }
