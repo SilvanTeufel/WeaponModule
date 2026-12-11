@@ -205,6 +205,12 @@ void UWeaponComponent::SyncAttributesFromWeapon(int32 Index)
 				PerfUnit->ProjectileBaseClass = Data.ProjectileClass;
 			}
 		}
+
+		// Muzzle-flash size of the current weapon (also runs on clients via OnRep_CurrentWeaponIndex).
+		if (APerformanceUnit* PerfUnit = Cast<APerformanceUnit>(Unit))
+		{
+			PerfUnit->SpawnVFXScaleMultiplier = Data.SpawnVFXScale;
+		}
 	}
 
 	// ShootAbility Instanzen finden und synchronisieren

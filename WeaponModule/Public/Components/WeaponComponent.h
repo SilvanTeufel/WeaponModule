@@ -37,6 +37,14 @@ struct FWeaponData : public FTableRowBase
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Weapon")
 	TSubclassOf<AProjectile> ProjectileClass;
 
+	/**
+	 * Size of the projectile's SpawnVFX (muzzle flash) for THIS weapon, multiplied onto the
+	 * projectile's own ScaleSpawnVFX. Soldier and ship share projectile classes - this tones a
+	 * weapon down (or up) for one of them only. 1 = as the projectile is authored.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Weapon", meta = (ClampMin = "0"))
+	float SpawnVFXScale = 1.f;
+
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Weapon")
 	float FireRate = 1.0f;
 
